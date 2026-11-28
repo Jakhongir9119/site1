@@ -6,7 +6,7 @@
 обновляет usage/usage-log.csv и usage/SUMMARY.md в репозитории.
 Никогда не ломает сессию: любые ошибки молча игнорируются.
 """
-import csv, glob, json, os, sys
+import csv, glob, json, os, subprocess, sys
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 
@@ -84,6 +84,23 @@ def main():
         w.writerows(rows)
 
     write_summary(rows, os.path.join(out_dir, "SUMMARY.md"))
+    save_to_git(root)
+
+
+def save_to_git(root):
+    """Коммитит и пушит только usage/, чтобы данные не терялись и не висели несохранёнными."""
+    def git(*args):
+        return subprocess.run(["git", "-C", root, *args], capture_output=True, text=True, timeout=25)
+    try:
+        if git("rev-parse", "--abbrev-ref", "@{u}").returncode != 0:
+            return  # у ветки нет удалённой пары — пушить некуда
+        if not git("status", "--porcelain", "--", "usage").stdout.strip():
+            return
+        git("add", "--", "usage")
+        git("commit", "-q", "-m", "Учёт токенов: автообновление", "--", "usage")
+        git("push", "-q")
+    except Exception:
+        pass
 
 
 def fmt(n):
