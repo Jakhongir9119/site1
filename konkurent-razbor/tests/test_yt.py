@@ -74,7 +74,7 @@ def test_recent_videos_hidden_views(monkeypatch):
         return {"items": [{"id": v,
                            "snippet": {"title": v, "publishedAt": "2026-11-01T00:00:00Z"},
                            "statistics": stats[v],
-                           "contentDetails": {"duration": "PT59S" if v != "v3" else "PT10M"}}
+                           "contentDetails": {"duration": "PT59S" if v == "v4" else "PT10M"}}
                           for v in ("v1", "v2", "v3", "v4")]}
     monkeypatch.setattr(yt, "api_get", fake)
     res = yt.recent_videos("UC1")
@@ -91,3 +91,44 @@ def test_cli_error_exit():
     assert p.returncode == 1
     assert "Ошибка YouTube API" in p.stderr
     assert "Traceback" not in p.stderr
+
+
+# --- после ревью ---
+
+def test_rank_separates_shorts_and_long():
+    vids = [{"id": f"s{i}", "views": 2000, "is_short": True} for i in range(5)] + \
+           [{"id": f"l{i}", "views": 40000, "is_short": False} for i in range(4)] + \
+           [{"id": "viral", "views": 400000, "is_short": False}]
+    ranked = yt.rank_videos(vids)
+    assert ranked[0]["id"] == "viral" and ranked[0]["outlier"] == 10.0
+    assert all(v["outlier"] == 1.0 for v in ranked if v["id"].startswith("l"))
+    assert all(v["outlier"] == 1.0 for v in ranked if v["id"].startswith("s"))
+
+
+def test_fresh_videos_excluded_from_baseline():
+    from datetime import datetime, timezone
+    now = datetime(2026, 11, 29, tzinfo=timezone.utc)
+    vids = [{"id": f"o{i}", "views": 1000, "published": "2026-11-01T00:00:00Z"} for i in range(3)] + \
+           [{"id": "new1", "views": 10, "published": "2026-11-28T22:00:00Z"},
+            {"id": "new2", "views": 5, "published": "2026-11-28T23:00:00Z"}]
+    ranked = {v["id"]: v for v in yt.rank_videos(vids, now=now)}
+    assert ranked["o0"]["outlier"] == 1.0
+    assert ranked["new1"]["fresh"] is True and ranked["o0"]["fresh"] is False
+
+
+def test_resolve_handle(monkeypatch):
+    seen = {}
+    def fake(endpoint, params):
+        seen.update(params)
+        return {"items": [{"contentDetails": {"relatedPlaylists": {"uploads": "UU1"}}}]} \
+            if endpoint == "channels" else {"items": []}
+    monkeypatch.setattr(yt, "api_get", fake)
+    assert yt.recent_videos("@someone") == []
+    assert seen.get("forHandle") == "@someone" and "id" not in seen
+
+
+def test_cli_unexpected_response_no_traceback(monkeypatch, capsys):
+    monkeypatch.setattr(yt, "api_get", lambda e, p: {"items": [{"contentDetails": {}}]})
+    assert yt.main(["videos", "UC1"]) == 1
+    err = capsys.readouterr().err
+    assert "Ошибка YouTube API" in err

@@ -10,6 +10,7 @@
 Квота: бесплатно 10 000 единиц в день; поиск стоит 100, остальные запросы — по 1.
 """
 import argparse
+import http.client
 import json
 import os
 import re
@@ -17,10 +18,12 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timedelta, timezone
 from statistics import median
 
 API_BASE = os.environ.get("YT_API_BASE", "https://www.googleapis.com/youtube/v3")
-SHORT_MAX_S = 180
+SHORT_MAX_S = 180  # эвристика: API не отличает Shorts, ≤3 мин считаем коротким
+FRESH_DAYS = 3     # ролики моложе — ещё набирают просмотры, в базу медианы не идут
 
 
 class YtError(Exception):
@@ -50,10 +53,27 @@ def outlier_score(views, baseline):
     return round(views / med, 1)
 
 
-def rank_videos(videos):
-    """Добавляет поле outlier и сортирует: сильнейшие выбросы сверху, без данных — в конце."""
-    baseline = [v["views"] for v in videos if v.get("views") is not None]
+def _published(v):
+    try:
+        return datetime.fromisoformat(v["published"].replace("Z", "+00:00"))
+    except Exception:
+        return None
+
+
+def rank_videos(videos, now=None):
+    """Добавляет outlier и fresh, сортирует: сильнейшие выбросы сверху, без данных — в конце.
+
+    Shorts и длинные ролики сравниваются только внутри своей группы.
+    Свежие ролики (моложе FRESH_DAYS) получают оценку, но в базу медианы не входят.
+    """
+    now = now or datetime.now(timezone.utc)
     for v in videos:
+        pub = _published(v)
+        v["fresh"] = pub is not None and now - pub < timedelta(days=FRESH_DAYS)
+    for v in videos:
+        baseline = [o["views"] for o in videos
+                    if o.get("views") is not None and not o["fresh"]
+                    and bool(o.get("is_short")) == bool(v.get("is_short"))]
         v["outlier"] = outlier_score(v.get("views"), baseline)
     return sorted(videos, key=lambda v: (v["outlier"] is None, -(v["outlier"] or 0)))
 
@@ -82,7 +102,7 @@ def api_get(endpoint, params):
         except Exception:
             msg = ""
         raise YtError(f"HTTP {e.code} {msg}".strip()) from None
-    except (urllib.error.URLError, OSError, ValueError) as e:
+    except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as e:
         raise YtError(str(getattr(e, "reason", e))) from None
 
 
@@ -108,12 +128,14 @@ def search_channels(query, region=None, lang=None, limit=10):
 
 
 def recent_videos(channel_id, limit=30):
-    ch = api_get("channels", {"part": "contentDetails", "id": channel_id}).get("items", [])
+    """channel_id — UC... или @handle."""
+    key = "forHandle" if channel_id.startswith("@") else "id"
+    ch = api_get("channels", {"part": "contentDetails", key: channel_id}).get("items", [])
     if not ch:
         raise YtError(f"канал {channel_id} не найден")
     uploads = ch[0]["contentDetails"]["relatedPlaylists"]["uploads"]
     items = api_get("playlistItems", {"part": "contentDetails", "playlistId": uploads,
-                                      "maxResults": min(limit, 50)}).get("items", [])
+                                      "maxResults": min(limit, 50)}).get("items", [])  # максимум 50 за запрос
     ids = [it["contentDetails"]["videoId"] for it in items]
     if not ids:
         return []
@@ -139,14 +161,21 @@ def main(argv=None):
     c.add_argument("--lang")
     c.add_argument("--limit", type=int, default=10)
     v = sub.add_parser("videos", help="последние ролики канала с оценкой выброса")
-    v.add_argument("channel_id")
+    v.add_argument("channel_id", help="UC... или @handle")
     v.add_argument("--limit", type=int, default=30)
     a = ap.parse_args(argv)
     try:
         res = (search_channels(a.query, a.region, a.lang, a.limit) if a.cmd == "channels"
                else recent_videos(a.channel_id, a.limit))
     except YtError as e:
-        print(f"Ошибка YouTube API: {e}", file=sys.stderr)
+        hint = ""
+        if "HTTP 400" in str(e) or "HTTP 403" in str(e):
+            if not os.environ.get("YOUTUBE_API_KEY"):
+                hint = " (вне облачной сессии задайте YOUTUBE_API_KEY)"
+        print(f"Ошибка YouTube API: {e}{hint}", file=sys.stderr)
+        return 1
+    except (KeyError, TypeError, IndexError) as e:
+        print(f"Ошибка YouTube API: неожиданный ответ ({e!r})", file=sys.stderr)
         return 1
     json.dump(res, sys.stdout, ensure_ascii=False, indent=2)
     print()
